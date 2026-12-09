@@ -1,0 +1,289 @@
+name: Build Naruto TBB Android (MUG1 Optimized)
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch_profile:
+        description: "Profil Optimasi CPU ARM64"
+        required: true
+        default: "turbo-v8.2a"
+        type: choice
+        options:
+          - turbo-v8.2a
+          - universal-v8a
+      use_thin_lto:
+        description: "Aktifkan ThinLTO (-flto=thin, +FPS tapi link lebih berat)"
+        required: true
+        default: true
+        type: boolean
+      gradle_project_dir:
+        description: "Folder gradlew ('auto', '.' jika di root, atau 'android')"
+        required: true
+        default: "auto"
+        type: string
+      ndk_version:
+        description: "Versi Android NDK (default: 27.2.12479018)"
+        required: true
+        default: "27.2.12479018"
+        type: string
+      clear_ccache:
+        description: "Reset ccache sebelum build (hanya jika build error aneh)"
+        required: true
+        default: false
+        type: boolean
+
+concurrency:
+  group: naruto-tbb-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: 1. Checkout Repository & Submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: 2. Bebaskan Disk & Tambah Swap 8 GB (Anti-OOM Linker ThinLTO)
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc || true
+          df -h
+          if [ ! -f /mnt/swapfile ]; then
+            sudo fallocate -l 8G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=8192
+            sudo chmod 600 /mnt/swapfile
+            sudo mkswap /mnt/swapfile
+            sudo swapon /mnt/swapfile
+          fi
+          free -h
+
+      - name: 3. Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: 4. Install ccache & ninja
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ccache ninja-build
+
+      - name: 5. Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: 6. Install NDK, CMake, & Build-Tools
+        env:
+          NDK_VER: ${{ inputs.ndk_version }}
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          if [ -d "${ANDROID_HOME}/ndk" ]; then
+            find "${ANDROID_HOME}/ndk" -mindepth 1 -maxdepth 1 ! -name "${NDK_VER}" -exec rm -rf {} + || true
+          fi
+          sdkmanager --install \
+            "ndk;${NDK_VER}" \
+            "cmake;3.22.1" \
+            "platform-tools" \
+            "build-tools;35.0.0"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VER}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/${NDK_VER}" >> "$GITHUB_ENV"
+
+      - name: 7. Restore ccache & Gradle Cache (Hemat Kuota Menit Repo Private)
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.ccache
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: naruto-tbb-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            naruto-tbb-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-
+            naruto-tbb-${{ inputs.arch_profile }}-
+
+      - name: 8. Konfigurasi ccache & Flag Optimasi ARM64 NDK
+        env:
+          ARCH_PROFILE: ${{ inputs.arch_profile }}
+          USE_THIN_LTO: ${{ inputs.use_thin_lto }}
+          CLEAR_CCACHE: ${{ inputs.clear_ccache }}
+        run: |
+          ccache --set-config=max_size=4.5G
+          ccache --set-config=compression=true
+          ccache --set-config=compression_level=4
+          ccache --set-config=sloppiness=pch_defines,time_macros,include_file_mtime,file_stat_matches
+          if [ "${CLEAR_CCACHE}" = "true" ]; then
+            ccache -C
+          fi
+          ccache -z
+
+          # Pilih profil arsitektur ARM64
+          if [ "${ARCH_PROFILE}" = "turbo-v8.2a" ]; then
+            ARCH_FLAG="-march=armv8.2-a+dotprod+fp16+crypto+crc -mtune=cortex-a76"
+          else
+            ARCH_FLAG="-march=armv8-a+crc -mtune=cortex-a55"
+          fi
+
+          # Flag agresif tapi aman IEEE-754 untuk fisika PowerPC static recomp
+          # (-ffast-math sengaja tidak dipasang global agar fisika/kolisi tidak glitch)
+          COMMON_OPT="-O3 ${ARCH_FLAG} -fomit-frame-pointer -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections -fvisibility=hidden -DNDEBUG"
+          LINK_OPT="-Wl,--gc-sections -Wl,--icf=safe -Wl,--as-needed -Wl,-O2 -Wl,--hash-style=gnu -fuse-ld=lld"
+
+          if [ "${USE_THIN_LTO}" = "true" ]; then
+            COMMON_OPT="${COMMON_OPT} -flto=thin"
+            LINK_OPT="${LINK_OPT} -flto=thin -Wl,--thinlto-jobs=2"
+          fi
+
+          echo "MUG1_COMMON_OPT=${COMMON_OPT}" >> "$GITHUB_ENV"
+          echo "MUG1_LINK_OPT=${LINK_OPT}" >> "$GITHUB_ENV"
+
+          # Gradle Init Script: suntikkan ccache + flag ARM64 ke CMake tanpa merusak build.gradle asli
+          cat << 'EOF' > "${GITHUB_WORKSPACE}/mug1-ndk-opt.gradle"
+          def cOpt = System.getenv("MUG1_COMMON_OPT") ?: "-O3"
+          def lOpt = System.getenv("MUG1_LINK_OPT") ?: ""
+          def ndkVer = System.getenv("NDK_VER_INPUT") ?: "27.2.12479018"
+
+          def applyMug1NdkOpt = { androidExt ->
+              if (androidExt == null) return
+              try { androidExt.ndkVersion = ndkVer } catch (Throwable ignored) {}
+              try {
+                  androidExt.defaultConfig.ndk.abiFilters.clear()
+                  androidExt.defaultConfig.ndk.abiFilters.add("arm64-v8a")
+              } catch (Throwable ignored) {}
+              try {
+                  def cmakeCfg = androidExt.defaultConfig.externalNativeBuild.cmake
+                  cmakeCfg.abiFilters.clear()
+                  cmakeCfg.abiFilters.add("arm64-v8a")
+                  cmakeCfg.arguments.addAll([
+                      "-DANDROID_ABI=arm64-v8a",
+                      "-DANDROID_ARM_NEON=TRUE",
+                      "-DCMAKE_BUILD_TYPE=Release",
+                      "-DCMAKE_C_COMPILER_LAUNCHER=/usr/bin/ccache",
+                      "-DCMAKE_CXX_COMPILER_LAUNCHER=/usr/bin/ccache",
+                      "-DCMAKE_C_FLAGS_RELEASE=${cOpt}",
+                      "-DCMAKE_CXX_FLAGS_RELEASE=${cOpt}",
+                      "-DCMAKE_C_FLAGS_RELWITHDEBINFO=${cOpt} -g1",
+                      "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=${cOpt} -g1",
+                      "-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=${lOpt}",
+                      "-DCMAKE_EXE_LINKER_FLAGS_RELEASE=${lOpt}"
+                  ])
+              } catch (Throwable ignored) {}
+          }
+
+          allprojects { proj ->
+              ["com.android.application", "com.android.library"].each { pluginId ->
+                  proj.plugins.withId(pluginId) {
+                      def ac = proj.extensions.findByName("androidComponents")
+                      if (ac != null && ac.metaClass.respondsTo(ac, "finalizeDsl", Closure)) {
+                          ac.finalizeDsl { ext -> applyMug1NdkOpt(ext) }
+                      } else {
+                          proj.afterEvaluate {
+                              applyMug1NdkOpt(proj.extensions.findByName("android"))
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+
+          echo "=== FLAG OPTIMASI AKTIF ==="
+          echo "C/CXX  : ${COMMON_OPT}"
+          echo "LINKER : ${LINK_OPT}"
+
+      - name: 9. Deteksi Gradle & Compile APK Release (ARM64)
+        env:
+          GRADLE_DIR_IN: ${{ inputs.gradle_project_dir }}
+          NDK_VER_INPUT: ${{ inputs.ndk_version }}
+          CCACHE_DIR: /home/runner/.ccache
+          GRADLE_OPTS: "-Xmx4g -Dorg.gradle.daemon=false"
+        run: |
+          if [ "${GRADLE_DIR_IN}" != "auto" ]; then
+            GDIR="${GRADLE_DIR_IN}"
+          elif [ -f "./gradlew" ]; then
+            GDIR="."
+          elif [ -f "./android/gradlew" ]; then
+            GDIR="./android"
+          else
+            FOUND_GW=$(find . -maxdepth 3 -name "gradlew" | head -n 1)
+            if [ -z "${FOUND_GW}" ]; then
+              echo "::error::gradlew tidak ditemukan! Isi input gradle_project_dir secara manual."
+              exit 1
+            fi
+            GDIR=$(dirname "${FOUND_GW}")
+          fi
+
+          echo "Gradle project dir: ${GDIR}"
+          echo "RESOLVED_GDIR=${GDIR}" >> "$GITHUB_ENV"
+
+          cd "${GDIR}"
+          chmod +x ./gradlew
+          ./gradlew assembleRelease \
+            --init-script "${GITHUB_WORKSPACE}/mug1-ndk-opt.gradle" \
+            --max-workers=3 \
+            --no-daemon \
+            --stacktrace
+
+      - name: 10. Statistik ccache
+        if: always()
+        run: ccache -s || true
+
+      - name: 11. Simpan ccache & Gradle Cache (Tetap Tersimpan Meski Link Gagal)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.ccache
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: naruto-tbb-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: 12. Align & Sign APK (Otomatis MUG1.jks jika Secrets Diatur)
+        env:
+          ARCH_PROFILE: ${{ inputs.arch_profile }}
+          KS_B64: ${{ secrets.MUG1_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.MUG1_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.MUG1_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.MUG1_KEY_PASS }}
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/dist"
+          RAW_APK=$(find "${RESOLVED_GDIR}" -path "*/outputs/apk/release/*.apk" | head -n 1)
+          if [ -z "${RAW_APK}" ]; then
+            echo "::error::APK hasil assembleRelease tidak ditemukan!"
+            exit 1
+          fi
+          echo "APK ditemukan: ${RAW_APK}"
+
+          ZIPALIGN=$(ls -1 "${ANDROID_HOME}"/build-tools/*/zipalign | sort -V | tail -n 1)
+          APKSIGNER=$(ls -1 "${ANDROID_HOME}"/build-tools/*/apksigner | sort -V | tail -n 1)
+
+          ALIGNED_APK="${GITHUB_WORKSPACE}/dist/NarutoTBB-${ARCH_PROFILE}-aligned.apk"
+          "${ZIPALIGN}" -f -p 4 "${RAW_APK}" "${ALIGNED_APK}"
+
+          if [ -n "${KS_B64}" ] && [ -n "${KS_PASS}" ] && [ -n "${KEY_ALIAS}" ]; then
+            echo "${KS_B64}" | base64 -d > /tmp/mug1.jks
+            FINAL_APK="${GITHUB_WORKSPACE}/dist/NarutoTBB-${ARCH_PROFILE}-MUG1-signed.apk"
+            "${APKSIGNER}" sign \
+              --ks /tmp/mug1.jks \
+              --ks-pass "pass:${KS_PASS}" \
+              --ks-key-alias "${KEY_ALIAS}" \
+              --key-pass "pass:${KEY_PASS:-$KS_PASS}" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "${FINAL_APK}" \
+              "${ALIGNED_APK}"
+            rm -f /tmp/mug1.jks "${ALIGNED_APK}"
+            echo "APK berhasil di-sign dengan MUG1.jks (V1+V2+V3)!"
+          else
+            mv "${ALIGNED_APK}" "${GITHUB_WORKSPACE}/dist/NarutoTBB-${ARCH_PROFILE}-MUG1-belum_sign.apk"
+            echo "Secrets MUG1.jks belum diatur -> output APK siap di-sign manual di MT Manager."
+          fi
+
+          ls -lh "${GITHUB_WORKSPACE}/dist/"
+
+      - name: 13. Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NarutoTBB-Android-${{ inputs.arch_profile }}
+          path: dist/*.apk
+          retention-days: 14
