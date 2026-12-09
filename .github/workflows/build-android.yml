@@ -100,10 +100,10 @@ jobs:
             ~/.ccache
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: naruto-tbb-v2-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: naruto-tbb-v3-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            naruto-tbb-v2-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-
-            naruto-tbb-v2-${{ inputs.arch_profile }}-
+            naruto-tbb-v3-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-
+            naruto-tbb-v3-${{ inputs.arch_profile }}-
 
       - name: 7. Suntik ccache & Flag Optimasi ARM64 ke Android NDK Toolchain
         env:
@@ -160,19 +160,64 @@ jobs:
           echo "C/CXX     : ${COMMON_OPT}"
           echo "LINKER    : ${LINK_OPT}"
 
-      - name: 8. Build Native Libraries ARM64 (scripts/build-android.sh)
+      - name: 8. Auto-Detect Script / Build Native ARM64 via CMake + Ninja
         env:
           CCACHE_DIR: /home/runner/.ccache
           CMAKE_BUILD_PARALLEL_LEVEL: "3"
         run: |
-          echo "=== ISI scripts/build-android.sh ==="
-          sed -n '1,120p' scripts/build-android.sh
-          echo "===================================="
-          chmod +x scripts/build-android.sh
-          bash scripts/build-android.sh
+          echo "=== STRUKTUR REPO (maxdepth 2) ==="
+          find . -maxdepth 2 -not -path '*/.git*' | sort
+          echo "=================================="
 
-          echo "=== CEK HASIL jniLibs/arm64-v8a ==="
-          ls -lh android/app/src/main/jniLibs/arm64-v8a/
+          # 1) Cari build-android.sh di mana saja dalam repo (maks kedalaman 3)
+          SH_SCRIPT=$(find . -maxdepth 3 -type f -name "*build*android*.sh" | head -n 1 || true)
+          if [ -n "${SH_SCRIPT}" ]; then
+            echo "Ditemukan script Linux: ${SH_SCRIPT}"
+            sed -n '1,120p' "${SH_SCRIPT}"
+            chmod +x "${SH_SCRIPT}"
+            bash "${SH_SCRIPT}"
+          else
+            # 2) Jika tidak ada .sh, tampilkan .ps1 (jika ada) untuk referensi lalu build langsung via CMake + Ninja
+            PS_SCRIPT=$(find . -maxdepth 3 -type f -name "*build*android*.ps1" | head -n 1 || true)
+            if [ -n "${PS_SCRIPT}" ]; then
+              echo "=== REFERENSI ${PS_SCRIPT} ==="
+              sed -n '1,140p' "${PS_SCRIPT}"
+              echo "=============================="
+            fi
+
+            if [ -f "CMakeLists.txt" ]; then
+              CMAKE_SRC="."
+            elif [ -f "android/CMakeLists.txt" ]; then
+              CMAKE_SRC="android"
+            else
+              CMAKE_SRC=$(dirname "$(find . -maxdepth 3 -name CMakeLists.txt | head -n 1)")
+            fi
+            echo "Menjalankan CMake langsung dari: ${CMAKE_SRC}"
+
+            cmake -S "${CMAKE_SRC}" -B build-android -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=arm64-v8a \
+              -DANDROID_PLATFORM=android-29 \
+              -DANDROID_STL=c++_shared \
+              -DCMAKE_BUILD_TYPE=Release
+
+            cmake --build build-android --parallel 3
+
+            # Kumpulkan seluruh .so hasil build + libc++_shared.so ke jniLibs/arm64-v8a
+            JNI_DIR="android/app/src/main/jniLibs/arm64-v8a"
+            mkdir -p "${JNI_DIR}"
+            echo "=== FILE .so HASIL BUILD ==="
+            find build-android -name "*.so" -exec ls -lh {} +
+            find build-android -name "*.so" -exec cp -Lfv {} "${JNI_DIR}/" \;
+
+            CPP_SO="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+            if [ -f "${CPP_SO}" ]; then
+              cp -fv "${CPP_SO}" "${JNI_DIR}/libc++_shared.so"
+            fi
+          fi
+
+          echo "=== CEK AKHIR jniLibs/arm64-v8a ==="
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/ || true
 
       - name: 9. Compile APK Release via Gradle
         env:
@@ -194,7 +239,7 @@ jobs:
             ~/.ccache
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: naruto-tbb-v2-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: naruto-tbb-v3-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: 12. Align & Sign APK (Otomatis MUG1.jks jika Secrets Diatur)
         env:
