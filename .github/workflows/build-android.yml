@@ -16,18 +16,13 @@ on:
         required: true
         default: true
         type: boolean
-      gradle_project_dir:
-        description: "Folder gradlew ('auto', '.' jika di root, atau 'android')"
-        required: true
-        default: "auto"
-        type: string
       ndk_version:
         description: "Versi Android NDK (default: 27.2.12479018)"
         required: true
         default: "27.2.12479018"
         type: string
       clear_ccache:
-        description: "Reset ccache sebelum build (hanya jika build error aneh)"
+        description: "Reset ccache sebelum build (hanya jika build bermasalah)"
         required: true
         default: false
         type: boolean
@@ -66,12 +61,12 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
-      - name: 4. Install ccache & ninja
+      - name: 4. Install ccache, ninja, & pkg-config
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ccache ninja-build
+          sudo apt-get install -y -qq ccache ninja-build pkg-config
 
-      - name: 5. Install NDK, CMake, & Build-Tools (SDK Bawaan Runner)
+      - name: 5. Install NDK & Build-Tools (SDK Bawaan Runner)
         env:
           NDK_VER: ${{ inputs.ndk_version }}
         run: |
@@ -81,21 +76,22 @@ jobs:
           else
             SDKMANAGER=$(ls -1 "${SDK_ROOT}"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)
           fi
-          echo "SDK_ROOT=${SDK_ROOT}"
-          echo "SDKMANAGER=${SDKMANAGER}"
           yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses > /dev/null || true
           if [ -d "${SDK_ROOT}/ndk" ]; then
             find "${SDK_ROOT}/ndk" -mindepth 1 -maxdepth 1 ! -name "${NDK_VER}" -exec rm -rf {} + || true
           fi
           "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --install \
             "ndk;${NDK_VER}" \
-            "cmake;3.22.1" \
             "platform-tools" \
             "build-tools;35.0.0"
+
+          NDK_PATH="${SDK_ROOT}/ndk/${NDK_VER}"
           echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${NDK_VER}" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=${SDK_ROOT}/ndk/${NDK_VER}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=${NDK_PATH}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${NDK_PATH}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
 
       - name: 6. Restore ccache & Gradle Cache (Hemat Kuota Menit Repo Private)
         uses: actions/cache/restore@v4
@@ -104,12 +100,12 @@ jobs:
             ~/.ccache
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: naruto-tbb-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: naruto-tbb-v2-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            naruto-tbb-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-
-            naruto-tbb-${{ inputs.arch_profile }}-
+            naruto-tbb-v2-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-
+            naruto-tbb-v2-${{ inputs.arch_profile }}-
 
-      - name: 7. Konfigurasi ccache & Flag Optimasi ARM64 NDK
+      - name: 7. Suntik ccache & Flag Optimasi ARM64 ke Android NDK Toolchain
         env:
           ARCH_PROFILE: ${{ inputs.arch_profile }}
           USE_THIN_LTO: ${{ inputs.use_thin_lto }}
@@ -124,16 +120,13 @@ jobs:
           fi
           ccache -z
 
-          # Pilih profil arsitektur ARM64
           if [ "${ARCH_PROFILE}" = "turbo-v8.2a" ]; then
             ARCH_FLAG="-march=armv8.2-a+dotprod+fp16+crypto+crc -mtune=cortex-a76"
           else
             ARCH_FLAG="-march=armv8-a+crc -mtune=cortex-a55"
           fi
 
-          # Flag agresif tapi aman IEEE-754 untuk fisika PowerPC static recomp
-          # (-ffast-math sengaja tidak dipasang global agar fisika/kolisi tidak glitch)
-          COMMON_OPT="-O3 ${ARCH_FLAG} -fomit-frame-pointer -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections -fvisibility=hidden -DNDEBUG"
+          COMMON_OPT="-O3 ${ARCH_FLAG} -fomit-frame-pointer -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections -DNDEBUG"
           LINK_OPT="-Wl,--gc-sections -Wl,--icf=safe -Wl,--as-needed -Wl,-O2 -Wl,--hash-style=gnu -fuse-ld=lld"
 
           if [ "${USE_THIN_LTO}" = "true" ]; then
@@ -141,100 +134,59 @@ jobs:
             LINK_OPT="${LINK_OPT} -flto=thin -Wl,--thinlto-jobs=2"
           fi
 
-          echo "MUG1_COMMON_OPT=${COMMON_OPT}" >> "$GITHUB_ENV"
-          echo "MUG1_LINK_OPT=${LINK_OPT}" >> "$GITHUB_ENV"
+          TC_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake"
+          cat << EOF >> "${TC_FILE}"
 
-          # Gradle Init Script: suntikkan ccache + flag ARM64 ke CMake tanpa merusak build.gradle asli
-          cat << 'EOF' > "${GITHUB_WORKSPACE}/mug1-ndk-opt.gradle"
-          def cOpt = System.getenv("MUG1_COMMON_OPT") ?: "-O3"
-          def lOpt = System.getenv("MUG1_LINK_OPT") ?: ""
-          def ndkVer = System.getenv("NDK_VER_INPUT") ?: "27.2.12479018"
-
-          def applyMug1NdkOpt = { androidExt ->
-              if (androidExt == null) return
-              try { androidExt.ndkVersion = ndkVer } catch (Throwable ignored) {}
-              try {
-                  androidExt.defaultConfig.ndk.abiFilters.clear()
-                  androidExt.defaultConfig.ndk.abiFilters.add("arm64-v8a")
-              } catch (Throwable ignored) {}
-              try {
-                  def cmakeCfg = androidExt.defaultConfig.externalNativeBuild.cmake
-                  cmakeCfg.abiFilters.clear()
-                  cmakeCfg.abiFilters.add("arm64-v8a")
-                  cmakeCfg.arguments.addAll([
-                      "-DANDROID_ABI=arm64-v8a",
-                      "-DANDROID_ARM_NEON=TRUE",
-                      "-DCMAKE_BUILD_TYPE=Release",
-                      "-DCMAKE_C_COMPILER_LAUNCHER=/usr/bin/ccache",
-                      "-DCMAKE_CXX_COMPILER_LAUNCHER=/usr/bin/ccache",
-                      "-DCMAKE_C_FLAGS_RELEASE=${cOpt}",
-                      "-DCMAKE_CXX_FLAGS_RELEASE=${cOpt}",
-                      "-DCMAKE_C_FLAGS_RELWITHDEBINFO=${cOpt} -g1",
-                      "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=${cOpt} -g1",
-                      "-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=${lOpt}",
-                      "-DCMAKE_EXE_LINKER_FLAGS_RELEASE=${lOpt}"
-                  ])
-              } catch (Throwable ignored) {}
-          }
-
-          allprojects { proj ->
-              ["com.android.application", "com.android.library"].each { pluginId ->
-                  proj.plugins.withId(pluginId) {
-                      def ac = proj.extensions.findByName("androidComponents")
-                      if (ac != null && ac.metaClass.respondsTo(ac, "finalizeDsl", Closure)) {
-                          ac.finalizeDsl { ext -> applyMug1NdkOpt(ext) }
-                      } else {
-                          proj.afterEvaluate {
-                              applyMug1NdkOpt(proj.extensions.findByName("android"))
-                          }
-                      }
-                  }
-              }
-          }
+          # === MUG1 ARM64 OPTIMIZATION HOOK ===
+          if(NOT DEFINED MUG1_OPT_APPLIED)
+            set(MUG1_OPT_APPLIED TRUE)
+            set(CMAKE_C_COMPILER_LAUNCHER "/usr/bin/ccache" CACHE STRING "" FORCE)
+            set(CMAKE_CXX_COMPILER_LAUNCHER "/usr/bin/ccache" CACHE STRING "" FORCE)
+            if(ANDROID_ABI STREQUAL "arm64-v8a")
+              string(APPEND CMAKE_C_FLAGS_RELEASE_INIT " ${COMMON_OPT}")
+              string(APPEND CMAKE_CXX_FLAGS_RELEASE_INIT " ${COMMON_OPT}")
+              string(APPEND CMAKE_C_FLAGS_RELWITHDEBINFO_INIT " ${COMMON_OPT}")
+              string(APPEND CMAKE_CXX_FLAGS_RELWITHDEBINFO_INIT " ${COMMON_OPT}")
+              string(APPEND CMAKE_SHARED_LINKER_FLAGS_RELEASE_INIT " ${LINK_OPT}")
+              string(APPEND CMAKE_SHARED_LINKER_FLAGS_RELWITHDEBINFO_INIT " ${LINK_OPT}")
+              string(APPEND CMAKE_EXE_LINKER_FLAGS_RELEASE_INIT " ${LINK_OPT}")
+              string(APPEND CMAKE_EXE_LINKER_FLAGS_RELWITHDEBINFO_INIT " ${LINK_OPT}")
+            endif()
+          endif()
           EOF
 
-          echo "=== FLAG OPTIMASI AKTIF ==="
-          echo "C/CXX  : ${COMMON_OPT}"
-          echo "LINKER : ${LINK_OPT}"
+          echo "=== FLAG OPTIMASI ARM64 AKTIF ==="
+          echo "Toolchain : ${TC_FILE}"
+          echo "C/CXX     : ${COMMON_OPT}"
+          echo "LINKER    : ${LINK_OPT}"
 
-      - name: 8. Deteksi Gradle & Compile APK Release (ARM64)
+      - name: 8. Build Native Libraries ARM64 (scripts/build-android.sh)
         env:
-          GRADLE_DIR_IN: ${{ inputs.gradle_project_dir }}
-          NDK_VER_INPUT: ${{ inputs.ndk_version }}
           CCACHE_DIR: /home/runner/.ccache
+          CMAKE_BUILD_PARALLEL_LEVEL: "3"
+        run: |
+          echo "=== ISI scripts/build-android.sh ==="
+          sed -n '1,120p' scripts/build-android.sh
+          echo "===================================="
+          chmod +x scripts/build-android.sh
+          bash scripts/build-android.sh
+
+          echo "=== CEK HASIL jniLibs/arm64-v8a ==="
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/
+
+      - name: 9. Compile APK Release via Gradle
+        env:
           GRADLE_OPTS: "-Xmx4g -Dorg.gradle.daemon=false"
         run: |
-          if [ "${GRADLE_DIR_IN}" != "auto" ]; then
-            GDIR="${GRADLE_DIR_IN}"
-          elif [ -f "./gradlew" ]; then
-            GDIR="."
-          elif [ -f "./android/gradlew" ]; then
-            GDIR="./android"
-          else
-            FOUND_GW=$(find . -maxdepth 3 -name "gradlew" | head -n 1)
-            if [ -z "${FOUND_GW}" ]; then
-              echo "::error::gradlew tidak ditemukan! Isi input gradle_project_dir secara manual."
-              exit 1
-            fi
-            GDIR=$(dirname "${FOUND_GW}")
-          fi
-
-          echo "Gradle project dir: ${GDIR}"
-          echo "RESOLVED_GDIR=${GDIR}" >> "$GITHUB_ENV"
-
-          cd "${GDIR}"
+          cd android
           chmod +x ./gradlew
-          ./gradlew assembleRelease \
-            --init-script "${GITHUB_WORKSPACE}/mug1-ndk-opt.gradle" \
-            --max-workers=3 \
-            --no-daemon \
-            --stacktrace
+          ./gradlew assembleRelease --no-daemon
 
-      - name: 9. Statistik ccache
+      - name: 10. Statistik ccache
         if: always()
         run: ccache -s || true
 
-      - name: 10. Simpan ccache & Gradle Cache (Tetap Tersimpan Meski Link Gagal)
+      - name: 11. Simpan ccache & Gradle Cache (Tetap Tersimpan Meski Gagal)
         if: always()
         uses: actions/cache/save@v4
         with:
@@ -242,9 +194,9 @@ jobs:
             ~/.ccache
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: naruto-tbb-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: naruto-tbb-v2-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: 11. Align & Sign APK (Otomatis MUG1.jks jika Secrets Diatur)
+      - name: 12. Align & Sign APK (Otomatis MUG1.jks jika Secrets Diatur)
         env:
           ARCH_PROFILE: ${{ inputs.arch_profile }}
           KS_B64: ${{ secrets.MUG1_KEYSTORE_B64 }}
@@ -253,9 +205,12 @@ jobs:
           KEY_PASS: ${{ secrets.MUG1_KEY_PASS }}
         run: |
           mkdir -p "${GITHUB_WORKSPACE}/dist"
-          RAW_APK=$(find "${RESOLVED_GDIR}" -path "*/outputs/apk/release/*.apk" | head -n 1)
+          RAW_APK=$(find android -path "*/outputs/apk/release/*.apk" | head -n 1)
           if [ -z "${RAW_APK}" ]; then
-            echo "::error::APK hasil assembleRelease tidak ditemukan!"
+            RAW_APK=$(find android -path "*/outputs/apk/*/*.apk" | head -n 1)
+          fi
+          if [ -z "${RAW_APK}" ]; then
+            echo "::error::APK hasil build tidak ditemukan!"
             exit 1
           fi
           echo "APK ditemukan: ${RAW_APK}"
@@ -288,7 +243,7 @@ jobs:
 
           ls -lh "${GITHUB_WORKSPACE}/dist/"
 
-      - name: 12. Upload APK Artifact
+      - name: 13. Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: NarutoTBB-Android-${{ inputs.arch_profile }}
