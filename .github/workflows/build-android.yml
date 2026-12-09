@@ -71,26 +71,33 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ccache ninja-build
 
-      - name: 5. Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
-      - name: 6. Install NDK, CMake, & Build-Tools
+      - name: 5. Install NDK, CMake, & Build-Tools (SDK Bawaan Runner)
         env:
           NDK_VER: ${{ inputs.ndk_version }}
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          if [ -d "${ANDROID_HOME}/ndk" ]; then
-            find "${ANDROID_HOME}/ndk" -mindepth 1 -maxdepth 1 ! -name "${NDK_VER}" -exec rm -rf {} + || true
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER=$(ls -1 "${SDK_ROOT}"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)
           fi
-          sdkmanager --install \
+          echo "SDK_ROOT=${SDK_ROOT}"
+          echo "SDKMANAGER=${SDKMANAGER}"
+          yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses > /dev/null || true
+          if [ -d "${SDK_ROOT}/ndk" ]; then
+            find "${SDK_ROOT}/ndk" -mindepth 1 -maxdepth 1 ! -name "${NDK_VER}" -exec rm -rf {} + || true
+          fi
+          "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --install \
             "ndk;${NDK_VER}" \
             "cmake;3.22.1" \
             "platform-tools" \
             "build-tools;35.0.0"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VER}" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/${NDK_VER}" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${NDK_VER}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${SDK_ROOT}/ndk/${NDK_VER}" >> "$GITHUB_ENV"
 
-      - name: 7. Restore ccache & Gradle Cache (Hemat Kuota Menit Repo Private)
+      - name: 6. Restore ccache & Gradle Cache (Hemat Kuota Menit Repo Private)
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -102,7 +109,7 @@ jobs:
             naruto-tbb-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-
             naruto-tbb-${{ inputs.arch_profile }}-
 
-      - name: 8. Konfigurasi ccache & Flag Optimasi ARM64 NDK
+      - name: 7. Konfigurasi ccache & Flag Optimasi ARM64 NDK
         env:
           ARCH_PROFILE: ${{ inputs.arch_profile }}
           USE_THIN_LTO: ${{ inputs.use_thin_lto }}
@@ -190,7 +197,7 @@ jobs:
           echo "C/CXX  : ${COMMON_OPT}"
           echo "LINKER : ${LINK_OPT}"
 
-      - name: 9. Deteksi Gradle & Compile APK Release (ARM64)
+      - name: 8. Deteksi Gradle & Compile APK Release (ARM64)
         env:
           GRADLE_DIR_IN: ${{ inputs.gradle_project_dir }}
           NDK_VER_INPUT: ${{ inputs.ndk_version }}
@@ -223,11 +230,11 @@ jobs:
             --no-daemon \
             --stacktrace
 
-      - name: 10. Statistik ccache
+      - name: 9. Statistik ccache
         if: always()
         run: ccache -s || true
 
-      - name: 11. Simpan ccache & Gradle Cache (Tetap Tersimpan Meski Link Gagal)
+      - name: 10. Simpan ccache & Gradle Cache (Tetap Tersimpan Meski Link Gagal)
         if: always()
         uses: actions/cache/save@v4
         with:
@@ -237,7 +244,7 @@ jobs:
             ~/.gradle/wrapper
           key: naruto-tbb-${{ inputs.arch_profile }}-lto-${{ inputs.use_thin_lto }}-${{ inputs.ndk_version }}-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: 12. Align & Sign APK (Otomatis MUG1.jks jika Secrets Diatur)
+      - name: 11. Align & Sign APK (Otomatis MUG1.jks jika Secrets Diatur)
         env:
           ARCH_PROFILE: ${{ inputs.arch_profile }}
           KS_B64: ${{ secrets.MUG1_KEYSTORE_B64 }}
@@ -281,9 +288,10 @@ jobs:
 
           ls -lh "${GITHUB_WORKSPACE}/dist/"
 
-      - name: 13. Upload APK Artifact
+      - name: 12. Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: NarutoTBB-Android-${{ inputs.arch_profile }}
           path: dist/*.apk
           retention-days: 14
+          
